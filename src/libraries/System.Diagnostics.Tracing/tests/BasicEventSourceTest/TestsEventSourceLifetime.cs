@@ -122,7 +122,6 @@ namespace BasicEventSourceTests
                     releaseDispatch.TrySetResult();
                 }
             }, iterations.ToString(CultureInfo.InvariantCulture)).Dispose();
-        }
 
         private sealed class RuntimeProviderListener : EventListener
         {
