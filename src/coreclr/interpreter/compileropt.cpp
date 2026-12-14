@@ -5,6 +5,162 @@
 
 #include <algorithm>
 
+void InterpCompiler::MarkVarLiveCB(int32_t *pVar, void *pData)
+{
+    static_cast<bool*>(pData)[*pVar] = true;
+}
+
+void InterpCompiler::CopyProp()
+{
+    // Suspension metadata contains implicit variable uses and definitions.
+    if (m_varsSize == 0 || m_asyncSuspendDataItems.GetSize() != 0)
+        return;
+
+    struct VarValue
+    {
+        InterpBasicBlock *pBB;
+        InterpInst *pDef;
+        InterpInst *pSourceDef;
+        int32_t source;
+        bool addressExposed;
+        bool callArg;
+    };
+
+    VarValue *pValues = getAllocator(IMK_CopyProp).allocateZeroed<VarValue>(m_varsSize);
+    bool *pLive = getAllocator(IMK_CopyProp).allocateZeroed<bool>(m_varsSize);
+
+    for (InterpBasicBlock *pBB = m_pEntryBB; pBB != nullptr; pBB = pBB->pNextBB)
+    {
+        for (InterpInst *pIns = pBB->pFirstIns; pIns != nullptr; pIns = pIns->pNext)
+        {
+            if (pIns->opcode == INTOP_LDLOCA)
+                pValues[pIns->sVars[0]].addressExposed = true;
+
+            // Call arguments need distinct slots in the call's contiguous argument area.
+            if ((pIns->flags & INTERP_INST_FLAG_CALL) && pIns->info.pCallInfo != nullptr)
+            {
+                int32_t *pArg = pIns->info.pCallInfo->pCallArgs;
+                if (pArg != nullptr)
+                {
+                    for (; *pArg != CALL_ARGS_TERMINATOR; pArg++)
+                        pValues[*pArg].callArg = true;
+                }
+            }
+        }
+    }
+
+    for (InterpBasicBlock *pBB = m_pEntryBB; pBB != nullptr; pBB = pBB->pNextBB)
+    {
+        auto valueFor = [pValues, pBB](int32_t var) -> VarValue&
+        {
+            VarValue &value = pValues[var];
+            if (value.pBB != pBB)
+            {
+                value.pBB = pBB;
+                value.pDef = nullptr;
+                value.pSourceDef = nullptr;
+                value.source = -1;
+            }
+            return value;
+        };
+
+        auto canPropagate = [this, pValues](int32_t var)
+        {
+            return !pValues[var].addressExposed && !pValues[var].callArg && !m_pVars[var].pinned;
+        };
+
+        for (InterpInst *pIns = pBB->pFirstIns; pIns != nullptr; pIns = pIns->pNext)
+        {
+            int32_t opcode = pIns->opcode;
+            if (opcode == INTOP_NOP)
+                continue;
+
+            for (int i = 0; i < g_interpOpSVars[opcode]; i++)
+            {
+                int32_t var = pIns->sVars[i];
+                if (var == CALL_ARGS_SVAR)
+                    continue;
+
+                VarValue &value = valueFor(var);
+                if (value.source != -1 && valueFor(value.source).pDef == value.pSourceDef)
+                {
+                    INTERP_DUMP("cprop %d -> %d\n", var, value.source);
+                    pIns->sVars[i] = value.source;
+                }
+            }
+
+            if (!g_interpOpDVars[opcode])
+                continue;
+
+            int32_t dVar = pIns->dVar;
+            bool isCopy = opcode == INTOP_MOV_4 || opcode == INTOP_MOV_8 || opcode == INTOP_MOV_VT;
+            if (isCopy)
+            {
+                int32_t sVar = pIns->sVars[0];
+                if (dVar == sVar)
+                {
+                    ClearIns(pIns);
+                    continue;
+                }
+
+                bool compatible = m_pVars[dVar].interpType == m_pVars[sVar].interpType &&
+                                  m_pVars[dVar].clsHnd == m_pVars[sVar].clsHnd &&
+                                  m_pVars[dVar].size == m_pVars[sVar].size &&
+                                  (opcode != INTOP_MOV_VT || pIns->data[0] == m_pVars[dVar].size);
+                isCopy = compatible && canPropagate(dVar) && canPropagate(sVar);
+                if (isCopy)
+                {
+                    InterpInst *pPrev = PrevRealIns(pIns);
+                    // Keep the store at the same point, including relative to throwing instructions.
+                    if (m_pVars[dVar].ILGlobal && !m_pVars[sVar].global &&
+                        pPrev != nullptr && g_interpOpDVars[pPrev->opcode] && pPrev->dVar == sVar &&
+                        pPrev->opcode != INTOP_DEF && !(pPrev->flags & INTERP_INST_FLAG_CALL))
+                    {
+                        INTERP_DUMP("cprop destination %d -> %d\n", sVar, dVar);
+                        pPrev->dVar = dVar;
+                        VarValue &destValue = valueFor(dVar);
+                        destValue.pDef = pPrev;
+                        destValue.source = -1;
+                        // Retain a copy for any later uses of the temporary.
+                        pIns->dVar = sVar;
+                        pIns->sVars[0] = dVar;
+                        dVar = sVar;
+                    }
+                }
+            }
+
+            VarValue &value = valueFor(dVar);
+            value.pDef = pIns;
+            value.source = -1;
+            if (isCopy)
+            {
+                value.source = pIns->sVars[0];
+                value.pSourceDef = valueFor(value.source).pDef;
+            }
+        }
+
+        // Non-global variables occur in only one block, so their live bits need no block reset.
+        // Global stores may be observed on successor or exceptional paths and must be retained.
+        for (InterpInst *pIns = pBB->pLastIns; pIns != nullptr; pIns = pIns->pPrev)
+        {
+            int32_t opcode = pIns->opcode;
+            if (g_interpOpDVars[opcode])
+            {
+                int32_t var = pIns->dVar;
+                if (!m_pVars[var].global && !pLive[var] &&
+                    opcode >= INTOP_MOV_I4_I1 && opcode <= INTOP_MOV_VT)
+                {
+                    INTERP_DUMP("remove dead store to %d\n", var);
+                    ClearIns(pIns);
+                    continue;
+                }
+                pLive[var] = false;
+            }
+            ForEachInsSVar(pIns, pLive, &InterpCompiler::MarkVarLiveCB);
+        }
+    }
+}
+
 // Allocates the offset for var at the stack position identified by
 // *pPos while bumping the pointer to point to the next stack location
 int32_t InterpCompiler::AllocVarOffset(int32_t var, int32_t *pPos)
@@ -240,6 +396,9 @@ void InterpCompiler::AllocOffsets()
     m_pDeferredCalls = NULL;
 
     InitializeGlobalVars();
+
+    if (!m_corJitFlags.IsSet(CORJIT_FLAGS::CORJIT_FLAG_DEBUG_CODE))
+        CopyProp();
 
     INTERP_DUMP("\nAllocating var offsets\n");
 

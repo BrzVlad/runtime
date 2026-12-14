@@ -1091,6 +1091,8 @@ private:
     int32_t* m_pDebugMethodEnterSeqPointSlot = nullptr; // fixup slot for first seq point offset in INTOP_DEBUG_METHOD_ENTER
 
     void FixLocallocRet();
+    void CopyProp();
+    void MarkVarLiveCB(int32_t *pVar, void *pData);
     void AllocOffsets();
     int32_t ComputeCodeSize();
     void EmitCode();
