@@ -12321,7 +12321,7 @@ void CEEInfo::JitProcessShutdownWork()
     if (interpreterMgr->m_interpreter != NULL)
     {
         interpreterMgr->m_interpreter->ProcessShutdownWork(this);
-        DumpInterpOpcodeCounts();
+        DumpInterpProfile();
     }
 #endif // FEATURE_INTERPRETER
 }

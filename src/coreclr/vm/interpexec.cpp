@@ -5,16 +5,30 @@
 
 // Uncomment to count executed interpreter opcodes and print the histogram at shutdown.
 // #define INTERP_COUNT_OPS
+// Uncomment to print the hottest interpreted methods at shutdown.
+// #define PROFILE_INTERP
 
 #include <limits>
 #include <functional>
 
-#ifdef INTERP_COUNT_OPS
+#if defined(INTERP_COUNT_OPS) || defined(PROFILE_INTERP)
 #include <algorithm>
-#if defined(TARGET_BROWSER) && defined(PERFTRACING_DISABLE_THREADS)
+#endif
+
+#if defined(INTERP_COUNT_OPS) && defined(TARGET_BROWSER) && defined(PERFTRACING_DISABLE_THREADS)
 #define INTERP_OPCODE_SNAPSHOTS
 #include <cstdlib>
 #endif
+
+#ifdef PROFILE_INTERP
+// The SAL __valid macro collides with libstdc++ identifiers included by <mutex>.
+#pragma push_macro("__valid")
+#undef __valid
+#include <mutex>
+#pragma pop_macro("__valid")
+#include <string>
+#include <unordered_map>
+#include <vector>
 #endif
 
 #include "threads.h"
@@ -63,7 +77,106 @@ static constexpr const char* s_interpOpcodeNames[] = {
 static_assert(ARRAY_SIZE(s_interpOpcodeNames) == INTOP_LAST);
 #endif // INTERP_COUNT_OPS
 
-void DumpInterpOpcodeCounts()
+#ifdef PROFILE_INTERP
+struct InterpMethodProfile
+{
+    std::atomic<uint64_t> calls{0};
+    std::atomic<uint64_t> opcodes{0};
+};
+
+struct InterpMethodProfiles
+{
+    std::mutex lock;
+    std::unordered_map<std::string, InterpMethodProfile> methods;
+};
+
+static InterpMethodProfiles& GetInterpMethodProfiles()
+{
+    // Managed threads can still be dispatching opcodes during process shutdown.
+    static InterpMethodProfiles* const profiles = new InterpMethodProfiles();
+    return *profiles;
+}
+
+static InterpMethodProfile* GetInterpMethodProfile(InterpMethod* method, bool entering)
+{
+    MethodDesc* methodDesc = method->methodHnd;
+    LPCUTF8 namespaceName = nullptr;
+    LPCUTF8 typeName = methodDesc->GetMethodTable()->GetFullyQualifiedNameInfo(&namespaceName);
+    LPCUTF8 methodName = methodDesc->GetName();
+    char token[16];
+    snprintf(token, sizeof(token), "%08x", methodDesc->GetMemberDef());
+
+    // Keep only copied metadata so that unloaded methods still appear in the report.
+    std::string name = "[";
+    name += methodDesc->GetModule()->GetAssembly()->GetSimpleName();
+    name += "] ";
+    if (namespaceName != nullptr && *namespaceName != '\0')
+    {
+        name += namespaceName;
+        name += '.';
+    }
+    if (typeName != nullptr)
+    {
+        name += typeName;
+        name += ':';
+    }
+    name += methodName != nullptr ? methodName : "<unknown>";
+    name += " (";
+    name += token;
+    name += ')';
+
+    InterpMethodProfile* profile;
+    {
+        InterpMethodProfiles& profiles = GetInterpMethodProfiles();
+        std::lock_guard<std::mutex> lock(profiles.lock);
+        profile = &profiles.methods.try_emplace(std::move(name)).first->second;
+    }
+    if (entering)
+        profile->calls.fetch_add(1, std::memory_order_relaxed);
+    return profile;
+}
+
+static void DumpInterpMethodProfile()
+{
+    struct MethodCounts
+    {
+        const char* name;
+        uint64_t opcodes;
+        uint64_t calls;
+    };
+
+    constexpr uint64_t opcodeThreshold = 100000;
+    std::vector<MethodCounts> hottest;
+    uint64_t total = 0;
+    {
+        InterpMethodProfiles& profiles = GetInterpMethodProfiles();
+        std::lock_guard<std::mutex> lock(profiles.lock);
+        for (const std::pair<const std::string, InterpMethodProfile>& entry : profiles.methods)
+        {
+            uint64_t opcodes = entry.second.opcodes.load(std::memory_order_relaxed);
+            total += opcodes;
+            if (opcodes > opcodeThreshold)
+                hottest.push_back({entry.first.c_str(), opcodes, entry.second.calls.load(std::memory_order_relaxed)});
+        }
+    }
+
+    std::sort(hottest.begin(), hottest.end(), [](const MethodCounts& lhs, const MethodCounts& rhs) {
+        return lhs.opcodes == rhs.opcodes ? strcmp(lhs.name, rhs.name) < 0 : lhs.opcodes > rhs.opcodes;
+    });
+
+    printf("Total executed opcodes %llu\n", static_cast<unsigned long long>(total));
+    uint64_t cumulative = 0;
+    for (const MethodCounts& method : hottest)
+    {
+        cumulative += method.opcodes;
+        printf("%d%% Opcounts %llu, calls %llu, Method %s\n", static_cast<int>(100.0 * cumulative / total),
+               static_cast<unsigned long long>(method.opcodes), static_cast<unsigned long long>(method.calls), method.name);
+    }
+    fflush(stdout);
+}
+#endif // PROFILE_INTERP
+
+void DumpInterpProfile()
 {
 #ifdef INTERP_COUNT_OPS
     unsigned orderedOps[INTOP_LAST];
@@ -90,6 +203,9 @@ void DumpInterpOpcodeCounts()
     }
     fflush(stdout);
 #endif // INTERP_COUNT_OPS
+#ifdef PROFILE_INTERP
+    DumpInterpMethodProfile();
+#endif
 }
 
 // Compiler reordering barrier. Prevents the compiler from moving memory accesses across this
@@ -1039,8 +1155,8 @@ NOINLINE static void InterpTryActivateDelayedR2RCode(InterpreterFrame* pInterpre
 
 // When enabled, each opcode dispatches directly to the next one via an indirect goto,
 // avoiding the overhead of the central switch dispatch.
-// Opcode counting uses the central switch.
-#if !defined(TARGET_WINDOWS) && !defined(TARGET_WASMARCH) && !defined(DEBUG) && !defined(INTERP_COUNT_OPS)
+// Opcode counting and method profiling use the central switch.
+#if !defined(TARGET_WINDOWS) && !defined(TARGET_WASMARCH) && !defined(DEBUG) && !defined(INTERP_COUNT_OPS) && !defined(PROFILE_INTERP)
 #define USE_COMPUTED_GOTO 1
 #endif
 
@@ -1690,6 +1806,9 @@ void InterpExecMethod(InterpreterFrame *pInterpreterFrame, InterpMethodContextFr
     bool frameNeedsTailcallUpdate = false;
     MethodDesc* targetMethod;
     uint32_t opcode;
+#ifdef PROFILE_INTERP
+    InterpMethodProfile* methodProfile = GetInterpMethodProfile(pMethod, pExceptionClauseArgs == nullptr);
+#endif
 
 #if USE_COMPUTED_GOTO
     static const void* const s_dispatchTable[] = {
@@ -1722,6 +1841,10 @@ SWITCH_OPCODE:
 #endif
             }
 #endif // INTERP_COUNT_OPS
+#ifdef PROFILE_INTERP
+            if (opcode < INTOP_LAST)
+                methodProfile->opcodes.fetch_add(1, std::memory_order_relaxed);
+#endif
             switch (opcode)
             {
 #endif // !USE_COMPUTED_GOTO
@@ -3794,6 +3917,9 @@ SWITCH_OPCODE:
                             stack = pFrame->pStack;
                             ip = pFrame->startIp->GetByteCodes();
                             pThreadContext->pStackPointer = stack + pMethod->allocaSize;
+#ifdef PROFILE_INTERP
+                            methodProfile = GetInterpMethodProfile(pMethod, true);
+#endif
                             INTOP_NEXT;
                         }
                         else if (isOpenVirtual)
@@ -3912,6 +4038,9 @@ CALL_INTERP_METHOD:
                         UNREACHABLE();
                     }
                     pThreadContext->pStackPointer = stack + pMethod->allocaSize;
+#ifdef PROFILE_INTERP
+                    methodProfile = GetInterpMethodProfile(pMethod, true);
+#endif
                     INTOP_NEXT;
                 }
                 INTOP_CASE(INTOP_NEWOBJ_GENERIC)
@@ -5206,6 +5335,9 @@ RESUME_AFTER_CATCH:
 
         if (COMPlusCheckForAbort(resumeIP) == NULL)
         {
+#ifdef PROFILE_INTERP
+            methodProfile = GetInterpMethodProfile(pMethod, false);
+#endif
             goto MAIN_LOOP;
         }
     }
@@ -5248,6 +5380,9 @@ EXIT_FRAME:
         pFrame->ip = NULL;
 
         pThreadContext->pStackPointer = pFrame->pStack + pMethod->allocaSize;
+#ifdef PROFILE_INTERP
+        methodProfile = GetInterpMethodProfile(pMethod, false);
+#endif
         goto MAIN_LOOP;
     }
 
