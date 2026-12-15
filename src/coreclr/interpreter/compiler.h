@@ -419,6 +419,8 @@ struct InterpVar
     unsigned int ILGlobal : 1; // Args and IL locals
     unsigned int alive : 1; // Used internally by the var offset allocator
     unsigned int pinned : 1; // Indicates that the var had the 'pinned' modifier in IL
+    unsigned int addressExposed : 1; // Address taken via ldloca
+    unsigned int usedAsCallArg : 1; // Appears in the argument list of a call
 
     InterpVar(InterpType interpType, CORINFO_CLASS_HANDLE clsHnd, int size)
     {
@@ -434,6 +436,8 @@ struct InterpVar
         ILGlobal = false;
         alive = false;
         pinned = false;
+        addressExposed = false;
+        usedAsCallArg = false;
     }
 };
 

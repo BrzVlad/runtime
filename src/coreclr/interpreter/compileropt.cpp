@@ -24,32 +24,10 @@ void InterpCompiler::CopyProp()
         InterpInst *pDef;
         InterpInst *pSourceDef;
         int32_t source;
-        bool addressExposed;
-        bool callArg;
     };
 
     VarValue *pValues = getAllocator(IMK_CopyProp).allocateZeroed<VarValue>(m_varsSize);
     bool *pLive = getAllocator(IMK_CopyProp).allocateZeroed<bool>(m_varsSize);
-
-    for (InterpBasicBlock *pBB = m_pEntryBB; pBB != nullptr; pBB = pBB->pNextBB)
-    {
-        for (InterpInst *pIns = pBB->pFirstIns; pIns != nullptr; pIns = pIns->pNext)
-        {
-            if (pIns->opcode == INTOP_LDLOCA)
-                pValues[pIns->sVars[0]].addressExposed = true;
-
-            // Call arguments need distinct slots in the call's contiguous argument area.
-            if ((pIns->flags & INTERP_INST_FLAG_CALL) && pIns->info.pCallInfo != nullptr)
-            {
-                int32_t *pArg = pIns->info.pCallInfo->pCallArgs;
-                if (pArg != nullptr)
-                {
-                    for (; *pArg != CALL_ARGS_TERMINATOR; pArg++)
-                        pValues[*pArg].callArg = true;
-                }
-            }
-        }
-    }
 
     for (InterpBasicBlock *pBB = m_pEntryBB; pBB != nullptr; pBB = pBB->pNextBB)
     {
@@ -66,9 +44,10 @@ void InterpCompiler::CopyProp()
             return value;
         };
 
-        auto canPropagate = [this, pValues](int32_t var)
+        // Call arguments need distinct slots in the call's contiguous argument area.
+        auto canPropagate = [this](int32_t var)
         {
-            return !pValues[var].addressExposed && !pValues[var].callArg && !m_pVars[var].pinned;
+            return !m_pVars[var].addressExposed && !m_pVars[var].usedAsCallArg && !m_pVars[var].pinned;
         };
 
         for (InterpInst *pIns = pBB->pFirstIns; pIns != nullptr; pIns = pIns->pNext)
@@ -255,12 +234,22 @@ void InterpCompiler::InitializeGlobalVars()
             if (opcode == INTOP_LDLOCA)
             {
                 int var = pIns->sVars[0];
+                m_pVars[var].addressExposed = true;
                 // If global flag is set, it means its offset was already allocated
                 if (!m_pVars[var].global)
                 {
                     AllocGlobalVarOffset(var);
                     m_pVars[var].global = true;
                     INTERP_DUMP("alloc global var %d to offset %d of size %d for ldloca\n", var, m_pVars[var].offset, m_pVars[var].size);
+                }
+            }
+            if ((pIns->flags & INTERP_INST_FLAG_CALL) && pIns->info.pCallInfo != nullptr)
+            {
+                int32_t *pArg = pIns->info.pCallInfo->pCallArgs;
+                if (pArg != nullptr)
+                {
+                    for (; *pArg != CALL_ARGS_TERMINATOR; pArg++)
+                        m_pVars[*pArg].usedAsCallArg = true;
                 }
             }
             ForEachInsVar(pIns, (void*)(size_t)pBB->index, &InterpCompiler::InitializeGlobalVarCB);
