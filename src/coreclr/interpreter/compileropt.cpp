@@ -6,6 +6,23 @@
 
 #include <algorithm>
 
+namespace
+{
+struct CopyPropValue
+{
+    InterpBasicBlock *pBB;
+    InterpInst *pDef;
+    InterpInst *pSourceDef;
+    int32_t source;
+};
+
+bool CanPropagateCopy(const InterpVar& var)
+{
+    // Call arguments need distinct slots in the call's contiguous argument area.
+    return !var.addressExposed && !var.usedAsCallArg && !var.pinned;
+}
+}
+
 void InterpCompiler::MarkVarLiveCB(int32_t *pVar, void *pData)
 {
     static_cast<bool*>(pData)[*pVar] = true;
@@ -18,38 +35,11 @@ void InterpCompiler::CopyProp()
     if (m_varsSize == 0 || m_asyncSuspendDataItems.GetSize() != 0)
         return;
 
-    struct VarValue
-    {
-        InterpBasicBlock *pBB;
-        InterpInst *pDef;
-        InterpInst *pSourceDef;
-        int32_t source;
-    };
-
-    VarValue *pValues = getAllocator(IMK_CopyProp).allocateZeroed<VarValue>(m_varsSize);
+    CopyPropValue *pValues = getAllocator(IMK_CopyProp).allocateZeroed<CopyPropValue>(m_varsSize);
     bool *pLive = getAllocator(IMK_CopyProp).allocateZeroed<bool>(m_varsSize);
 
     for (InterpBasicBlock *pBB = m_pEntryBB; pBB != nullptr; pBB = pBB->pNextBB)
     {
-        auto valueFor = [pValues, pBB](int32_t var) -> VarValue&
-        {
-            VarValue &value = pValues[var];
-            if (value.pBB != pBB)
-            {
-                value.pBB = pBB;
-                value.pDef = nullptr;
-                value.pSourceDef = nullptr;
-                value.source = -1;
-            }
-            return value;
-        };
-
-        // Call arguments need distinct slots in the call's contiguous argument area.
-        auto canPropagate = [this](int32_t var)
-        {
-            return !m_pVars[var].addressExposed && !m_pVars[var].usedAsCallArg && !m_pVars[var].pinned;
-        };
-
         for (InterpInst *pIns = pBB->pFirstIns; pIns != nullptr; pIns = pIns->pNext)
         {
             int32_t opcode = pIns->opcode;
@@ -62,8 +52,9 @@ void InterpCompiler::CopyProp()
                 if (var == CALL_ARGS_SVAR)
                     continue;
 
-                VarValue &value = valueFor(var);
-                if (value.source != -1 && valueFor(value.source).pDef == value.pSourceDef)
+                const CopyPropValue &value = pValues[var];
+                // The copy must be local to this block; the source only needs to be unchanged since the copy.
+                if (value.pBB == pBB && value.source != -1 && pValues[value.source].pDef == value.pSourceDef)
                 {
                     INTERP_DUMP("cprop %d -> %d\n", var, value.source);
                     pIns->sVars[i] = value.source;
@@ -88,20 +79,19 @@ void InterpCompiler::CopyProp()
                                   m_pVars[dVar].clsHnd == m_pVars[sVar].clsHnd &&
                                   m_pVars[dVar].size == m_pVars[sVar].size &&
                                   (opcode != INTOP_MOV_VT || pIns->data[0] == m_pVars[dVar].size);
-                isCopy = compatible && canPropagate(dVar) && canPropagate(sVar);
-                if (isCopy)
+                isCopy = compatible && CanPropagateCopy(m_pVars[dVar]) && CanPropagateCopy(m_pVars[sVar]);
+                if (isCopy && m_pVars[dVar].ILGlobal && !m_pVars[sVar].global)
                 {
                     InterpInst *pPrev = PrevRealIns(pIns);
-                    // Keep the store at the same point, including relative to throwing instructions.
-                    if (m_pVars[dVar].ILGlobal && !m_pVars[sVar].global &&
-                        pPrev != nullptr && g_interpOpDVars[pPrev->opcode] && pPrev->dVar == sVar &&
+                    if (pPrev != nullptr && g_interpOpDVars[pPrev->opcode] && pPrev->dVar == sVar &&
                         pPrev->opcode != INTOP_DEF && !(pPrev->flags & INTERP_INST_FLAG_CALL))
                     {
+                        // `tmp = value; local = tmp` becomes `local = value; tmp = local`.
+                        // IL vars are treated as globals so can't be removed. Doing this switch
+                        // can allow optimizing out the `tmp` var instead.
                         INTERP_DUMP("cprop destination %d -> %d\n", sVar, dVar);
                         pPrev->dVar = dVar;
-                        VarValue &destValue = valueFor(dVar);
-                        destValue.pDef = pPrev;
-                        destValue.source = -1;
+                        pValues[dVar] = {pBB, pPrev, nullptr, -1};
                         // Retain a copy for any later uses of the temporary.
                         pIns->dVar = sVar;
                         pIns->sVars[0] = dVar;
@@ -110,14 +100,9 @@ void InterpCompiler::CopyProp()
                 }
             }
 
-            VarValue &value = valueFor(dVar);
-            value.pDef = pIns;
-            value.source = -1;
-            if (isCopy)
-            {
-                value.source = pIns->sVars[0];
-                value.pSourceDef = valueFor(value.source).pDef;
-            }
+            int32_t source = isCopy ? pIns->sVars[0] : -1;
+            InterpInst *pSourceDef = isCopy ? pValues[source].pDef : nullptr;
+            pValues[dVar] = {pBB, pIns, pSourceDef, source};
         }
 
         // Non-global variables occur in only one block, so their live bits need no block reset.
