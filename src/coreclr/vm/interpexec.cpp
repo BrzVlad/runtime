@@ -3,8 +3,19 @@
 
 #ifdef FEATURE_INTERPRETER
 
+// Uncomment to count executed interpreter opcodes and print the histogram at shutdown.
+// #define INTERP_COUNT_OPS
+
 #include <limits>
 #include <functional>
+
+#ifdef INTERP_COUNT_OPS
+#include <algorithm>
+#if defined(TARGET_BROWSER) && defined(PERFTRACING_DISABLE_THREADS)
+#define INTERP_OPCODE_SNAPSHOTS
+#include <cstdlib>
+#endif
+#endif
 
 #include "threads.h"
 #include "gcenv.h"
@@ -27,6 +38,59 @@ extern "C" void SamplingProfiler_OnSamplepoint();
 #include <limits>
 #include <functional>
 #include <atomic>
+
+#ifdef INTERP_COUNT_OPS
+#ifdef INTERP_OPCODE_SNAPSHOTS
+static uint64_t s_interpOpcodeCounts[INTOP_LAST];
+#else
+static std::atomic<uint64_t> s_interpOpcodeCounts[INTOP_LAST]{};
+#endif
+
+static uint64_t GetInterpOpcodeCount(unsigned op)
+{
+#ifdef INTERP_OPCODE_SNAPSHOTS
+    return s_interpOpcodeCounts[op];
+#else
+    return s_interpOpcodeCounts[op].load(std::memory_order_relaxed);
+#endif
+}
+
+static constexpr const char* s_interpOpcodeNames[] = {
+#define OPDEF(a,b,c,d,e,f) b,
+#include "intops.def"
+#undef OPDEF
+};
+static_assert(ARRAY_SIZE(s_interpOpcodeNames) == INTOP_LAST);
+#endif // INTERP_COUNT_OPS
+
+void DumpInterpOpcodeCounts()
+{
+#ifdef INTERP_COUNT_OPS
+    unsigned orderedOps[INTOP_LAST];
+    uint64_t counts[INTOP_LAST];
+    uint64_t total = 0;
+    for (unsigned op = 0; op < INTOP_LAST; ++op)
+    {
+        orderedOps[op] = op;
+        counts[op] = GetInterpOpcodeCount(op);
+        total += counts[op];
+    }
+    std::sort(orderedOps, orderedOps + INTOP_LAST, [&counts](unsigned lhs, unsigned rhs) {
+        const uint64_t lhsCount = counts[lhs];
+        const uint64_t rhsCount = counts[rhs];
+        return lhsCount == rhsCount ? lhs < rhs : lhsCount > rhsCount;
+    });
+
+    printf("total ops %llu\n", (unsigned long long)total);
+    for (unsigned op : orderedOps)
+    {
+        const uint64_t count = counts[op];
+        const double percent = total == 0 ? 0.0 : (double)count / total * 100;
+        printf("%s : %llu (%.2f%%)\n", s_interpOpcodeNames[op], (unsigned long long)count, percent);
+    }
+    fflush(stdout);
+#endif // INTERP_COUNT_OPS
+}
 
 // Compiler reordering barrier. Prevents the compiler from moving memory accesses across this
 // point. It emits no instructions and provides no CPU or cross-thread ordering; use it only to
@@ -975,7 +1039,8 @@ NOINLINE static void InterpTryActivateDelayedR2RCode(InterpreterFrame* pInterpre
 
 // When enabled, each opcode dispatches directly to the next one via an indirect goto,
 // avoiding the overhead of the central switch dispatch.
-#if !defined(TARGET_WINDOWS) && !defined(TARGET_WASMARCH) && !defined(DEBUG)
+// Opcode counting uses the central switch.
+#if !defined(TARGET_WINDOWS) && !defined(TARGET_WASMARCH) && !defined(DEBUG) && !defined(INTERP_COUNT_OPS)
 #define USE_COMPUTED_GOTO 1
 #endif
 
@@ -1555,6 +1620,25 @@ void InterpExecMethod(InterpreterFrame *pInterpreterFrame, InterpMethodContextFr
     }
     CONTRACTL_END;
 
+#ifdef INTERP_OPCODE_SNAPSHOTS
+    static bool initializedOpcodeSnapshots = false;
+    if (!initializedOpcodeSnapshots)
+    {
+        initializedOpcodeSnapshots = true;
+        const char* snapshots = std::getenv("DOTNET_InterpOpcodeSnapshot");
+        if (snapshots != nullptr && strcmp(snapshots, "1") == 0)
+        {
+            // Expose the counter order and address only to explicitly enabled browser profiling sessions.
+            printf("INTERP_OPCODE_BUFFER %u %u\n", (unsigned)(uintptr_t)s_interpOpcodeCounts, (unsigned)INTOP_LAST);
+            printf("INTERP_OPCODE_NAMES");
+            for (const char* name : s_interpOpcodeNames)
+                printf(" %s", name);
+            printf("\n");
+            fflush(stdout);
+        }
+    }
+#endif // INTERP_OPCODE_SNAPSHOTS
+
     TADDR resumeSP = 0;
     TADDR resumeIP = 0;
 
@@ -1628,6 +1712,16 @@ MAIN_LOOP:
 #else
             opcode = ip[0];
 SWITCH_OPCODE:
+#ifdef INTERP_COUNT_OPS
+            if (opcode < INTOP_LAST)
+            {
+#ifdef INTERP_OPCODE_SNAPSHOTS
+                ++s_interpOpcodeCounts[opcode];
+#else
+                s_interpOpcodeCounts[opcode].fetch_add(1, std::memory_order_relaxed);
+#endif
+            }
+#endif // INTERP_COUNT_OPS
             switch (opcode)
             {
 #endif // !USE_COMPUTED_GOTO

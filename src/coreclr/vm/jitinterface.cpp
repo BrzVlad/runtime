@@ -58,6 +58,10 @@
 #include "tailcallhelp.h"
 #include "patchpointinfo.h"
 
+#ifdef FEATURE_INTERPRETER
+#include "interpexec.h"
+#endif
+
 #ifdef FEATURE_INTERPRETER_DIRECT_CALLS
 using RuntimeCodeGenInfo = CInterpreterJitInfo;
 static_assert(!std::is_polymorphic<ICorStaticInfo>::value);
@@ -12317,6 +12321,7 @@ void CEEInfo::JitProcessShutdownWork()
     if (interpreterMgr->m_interpreter != NULL)
     {
         interpreterMgr->m_interpreter->ProcessShutdownWork(this);
+        DumpInterpOpcodeCounts();
     }
 #endif // FEATURE_INTERPRETER
 }
