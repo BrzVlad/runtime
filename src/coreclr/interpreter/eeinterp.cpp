@@ -4,9 +4,31 @@
 #include "interpreter.h"
 #include "compiler.h"
 #include "eeinterp.h"
+#include "interptiming.h"
 
+#include <atomic>
+#include <inttypes.h>
 #include <string.h>
 #include <stdio.h>
+
+static std::atomic<uint64_t> s_compileCount{0};
+static std::atomic<uint64_t> s_compileNanoseconds{0};
+static std::atomic<uint64_t> s_copyPropCount{0};
+static std::atomic<uint64_t> s_copyPropNanoseconds{0};
+
+void RecordInterpTiming(InterpTimingKind kind, uint64_t nanoseconds)
+{
+    if (kind == InterpTimingKind::CompileMethod)
+    {
+        s_compileCount.fetch_add(1, std::memory_order_relaxed);
+        s_compileNanoseconds.fetch_add(nanoseconds, std::memory_order_relaxed);
+    }
+    else
+    {
+        s_copyPropCount.fetch_add(1, std::memory_order_relaxed);
+        s_copyPropNanoseconds.fetch_add(nanoseconds, std::memory_order_relaxed);
+    }
+}
 
 /*****************************************************************************/
 ICorJitHost* g_interpHost        = nullptr;
@@ -69,6 +91,7 @@ CorJitResult CILInterp::compileMethod(ICorJitInfo*         comp,
                                    uint8_t**            entryAddress,
                                    uint32_t*            nativeSizeOfCode)
 {
+    InterpTimingScope timing(InterpTimingKind::CompileMethod, InterpConfig.InterpTimeStats() != 0);
 #ifdef FEATURE_INTERPRETER_DIRECT_CALLS
     COMP_HANDLE compHnd = static_cast<CInterpreterJitInfo*>(comp);
 #else
@@ -126,6 +149,7 @@ CorJitResult CILInterp::compileMethod(ICorJitInfo*         comp,
 
     if (!doInterpret)
     {
+        timing.Cancel();
         return CORJIT_SKIPPED;
     }
 #endif // FEATURE_DYNAMIC_CODE_COMPILED
@@ -185,6 +209,13 @@ CorJitResult CILInterp::compileMethod(ICorJitInfo*         comp,
 
 void CILInterp::ProcessShutdownWork(ICorStaticInfo* statInfo)
 {
+    if (InterpConfig.InterpTimeStats() != 0)
+    {
+        fprintf(stdout, "Interpreter timing: compileMethod count=%" PRIu64 " ns=%" PRIu64
+                        " CopyProp count=%" PRIu64 " ns=%" PRIu64 "\n",
+                s_compileCount.load(std::memory_order_relaxed), s_compileNanoseconds.load(std::memory_order_relaxed),
+                s_copyPropCount.load(std::memory_order_relaxed), s_copyPropNanoseconds.load(std::memory_order_relaxed));
+    }
 #if MEASURE_MEM_ALLOC
     if (InterpCompiler::s_dspMemStats)
     {

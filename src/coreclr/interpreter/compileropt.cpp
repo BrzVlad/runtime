@@ -2,6 +2,7 @@
 // The .NET Foundation licenses this file to you under the MIT license.
 #include "interpreter.h"
 #include "stackmap.h"
+#include "interptiming.h"
 
 #include <algorithm>
 
@@ -12,6 +13,7 @@ void InterpCompiler::MarkVarLiveCB(int32_t *pVar, void *pData)
 
 void InterpCompiler::CopyProp()
 {
+    InterpTimingScope timing(InterpTimingKind::CopyProp, InterpConfig.InterpTimeStats() != 0);
     // Suspension metadata contains implicit variable uses and definitions.
     if (m_varsSize == 0 || m_asyncSuspendDataItems.GetSize() != 0)
         return;
