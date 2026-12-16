@@ -4,6 +4,10 @@
 #ifndef _INTOPSSHARED_H_
 #define _INTOPSSHARED_H_
 
+// Uncomment to trace executed opcodes and their stack offsets without crossing basic blocks.
+// The file is <prefix>.<pid>.bin; set DOTNET_InterpOpTraceFile to override the prefix "interp-optrace".
+// #define INTERP_TRACE_OPS
+
 #define OPDEF(a,b,c,d,e,f) a,
 typedef enum
 {

@@ -7,6 +7,7 @@
 // #define INTERP_COUNT_OPS
 // Uncomment to print the hottest interpreted methods at shutdown.
 // #define PROFILE_INTERP
+// Enable INTERP_TRACE_OPS in intopsshared.h to collect traces for playground/intop-trace-finder.
 
 #include <limits>
 #include <functional>
@@ -53,6 +54,15 @@ extern "C" void SamplingProfiler_OnSamplepoint();
 #include <functional>
 #include <atomic>
 
+#if defined(INTERP_COUNT_OPS) || defined(INTERP_TRACE_OPS)
+static constexpr const char* s_interpOpcodeNames[] = {
+#define OPDEF(a,b,c,d,e,f) b,
+#include "intops.def"
+#undef OPDEF
+};
+static_assert(ARRAY_SIZE(s_interpOpcodeNames) == INTOP_LAST);
+#endif
+
 #ifdef INTERP_COUNT_OPS
 #ifdef INTERP_OPCODE_SNAPSHOTS
 static uint64_t s_interpOpcodeCounts[INTOP_LAST];
@@ -68,14 +78,185 @@ static uint64_t GetInterpOpcodeCount(unsigned op)
     return s_interpOpcodeCounts[op].load(std::memory_order_relaxed);
 #endif
 }
+#endif // INTERP_COUNT_OPS
 
-static constexpr const char* s_interpOpcodeNames[] = {
-#define OPDEF(a,b,c,d,e,f) b,
+#ifdef INTERP_TRACE_OPS
+// Binary trace format (little endian):
+//   header: "INTOPTRC", u32 version, u32 opcode count, then for each opcode:
+//           u8 dvar count, u8 svar count, u8 flags, u8 name length, name bytes
+//   chunks: u32 stream id, u32 record byte count, records
+//   record: u16 opcode followed by one encoded offset per dvar and svar, or a u16 break marker
+//   offset: u16, or 0xFFFF followed by the full u32 offset
+// Each stream is the dispatch sequence of one thread. Its chunks appear in order, but chunks from
+// different streams are interleaved. A break marks a basic-block entry or a non-contiguous
+// dispatch, for example after a call or return.
+static constexpr uint32_t InterpOpTraceVersion = 1;
+static constexpr uint16_t InterpOpTraceBreak = 0xFFFF;
+static constexpr uint16_t InterpOpTraceLongOffset = 0xFFFF;
+// The svar is the address of a local rather than a value read from it.
+static constexpr uint8_t InterpOpTraceFlagAddressSVar = 1;
+static constexpr uint32_t InterpOpTraceChunkHeaderSize = 8;
+static constexpr uint32_t InterpOpTraceCapacity = 1 << 20;
+static constexpr uint32_t InterpOpTraceMaxRecordSize = 64;
+
+static constexpr uint8_t s_interpTraceOpLen[] = {
+#define OPDEF(a,b,c,d,e,f) c,
 #include "intops.def"
 #undef OPDEF
 };
-static_assert(ARRAY_SIZE(s_interpOpcodeNames) == INTOP_LAST);
-#endif // INTERP_COUNT_OPS
+static constexpr uint8_t s_interpTraceOpDVars[] = {
+#define OPDEF(a,b,c,d,e,f) d,
+#include "intops.def"
+#undef OPDEF
+};
+static constexpr uint8_t s_interpTraceOpSVars[] = {
+#define OPDEF(a,b,c,d,e,f) e,
+#include "intops.def"
+#undef OPDEF
+};
+static_assert(ARRAY_SIZE(s_interpTraceOpLen) == INTOP_LAST);
+static_assert(INTOP_LAST < InterpOpTraceBreak);
+
+struct InterpOpTraceBuffer
+{
+    InterpOpTraceBuffer* pNext;
+    const int32_t* pNextIp;
+    uint32_t used;
+    // Chunk header followed by records.
+    uint8_t data[InterpOpTraceChunkHeaderSize + InterpOpTraceCapacity];
+};
+
+static std::atomic<InterpOpTraceBuffer*> s_interpOpTraceBuffers{nullptr};
+static std::atomic<uint32_t> s_interpOpTraceStreamCount{0};
+static PLATFORM_THREAD_LOCAL InterpOpTraceBuffer* t_pInterpOpTraceBuffer;
+
+static uint32_t GetInterpTraceOpSVars(uint32_t opcode)
+{
+    // ldloca stores the address of a local but doesn't declare the local as an svar.
+    return s_interpTraceOpSVars[opcode] + (opcode == INTOP_LDLOCA ? 1 : 0);
+}
+
+static FILE* OpenInterpOpTraceFile()
+{
+    const char* prefix = getenv("DOTNET_InterpOpTraceFile");
+    if (prefix == nullptr || *prefix == '\0')
+        prefix = "interp-optrace";
+
+    char path[4096];
+    snprintf(path, sizeof(path), "%s.%u.bin", prefix, (unsigned)GCToOSInterface::GetCurrentProcessId());
+    FILE* file = fopen(path, "wb");
+    if (file == nullptr)
+    {
+        fprintf(stderr, "Failed to open interpreter opcode trace file %s\n", path);
+        return nullptr;
+    }
+
+    const uint32_t header[] = { InterpOpTraceVersion, (uint32_t)INTOP_LAST };
+    fwrite("INTOPTRC", 1, 8, file);
+    fwrite(header, sizeof(header), 1, file);
+    for (uint32_t opcode = 0; opcode < INTOP_LAST; opcode++)
+    {
+        const size_t nameLength = strlen(s_interpOpcodeNames[opcode]);
+        _ASSERTE(nameLength <= UINT8_MAX);
+        const uint8_t info[] = {
+            s_interpTraceOpDVars[opcode],
+            (uint8_t)GetInterpTraceOpSVars(opcode),
+            (uint8_t)(opcode == INTOP_LDLOCA ? InterpOpTraceFlagAddressSVar : 0),
+            (uint8_t)nameLength };
+        fwrite(info, sizeof(info), 1, file);
+        fwrite(s_interpOpcodeNames[opcode], 1, nameLength, file);
+    }
+    return file;
+}
+
+static FILE* GetInterpOpTraceFile()
+{
+    static FILE* const file = OpenInterpOpTraceFile();
+    return file;
+}
+
+static void FlushInterpOpTraceBuffer(InterpOpTraceBuffer* pBuffer)
+{
+    FILE* file = GetInterpOpTraceFile();
+    if (pBuffer->used == 0 || file == nullptr)
+        return;
+
+    memcpy(pBuffer->data + 4, &pBuffer->used, sizeof(uint32_t));
+    // A single fwrite call keeps the chunk contiguous when several threads flush concurrently.
+    fwrite(pBuffer->data, 1, InterpOpTraceChunkHeaderSize + pBuffer->used, file);
+    pBuffer->used = 0;
+}
+
+NOINLINE static InterpOpTraceBuffer* CreateInterpOpTraceBuffer()
+{
+    // Buffers are never freed so that they can still be flushed at shutdown after their thread exits.
+    InterpOpTraceBuffer* pBuffer = new InterpOpTraceBuffer();
+    pBuffer->pNextIp = nullptr;
+    pBuffer->used = 0;
+    const uint32_t streamId = s_interpOpTraceStreamCount.fetch_add(1, std::memory_order_relaxed);
+    memcpy(pBuffer->data, &streamId, sizeof(uint32_t));
+
+    InterpOpTraceBuffer* pHead = s_interpOpTraceBuffers.load(std::memory_order_relaxed);
+    do
+    {
+        pBuffer->pNext = pHead;
+    } while (!s_interpOpTraceBuffers.compare_exchange_weak(pHead, pBuffer, std::memory_order_release, std::memory_order_relaxed));
+
+    t_pInterpOpTraceBuffer = pBuffer;
+    return pBuffer;
+}
+
+static uint8_t* WriteInterpOpTraceU16(uint8_t* pData, uint16_t value)
+{
+    memcpy(pData, &value, sizeof(value));
+    return pData + sizeof(value);
+}
+
+static void TraceInterpOp(const int32_t* ip, uint32_t opcode)
+{
+    InterpOpTraceBuffer* pBuffer = t_pInterpOpTraceBuffer;
+    if (pBuffer == nullptr)
+        pBuffer = CreateInterpOpTraceBuffer();
+    if (pBuffer->used + InterpOpTraceMaxRecordSize > InterpOpTraceCapacity)
+        FlushInterpOpTraceBuffer(pBuffer);
+
+    uint8_t* const pStart = pBuffer->data + InterpOpTraceChunkHeaderSize + pBuffer->used;
+    uint8_t* pData = pStart;
+    if (ip != pBuffer->pNextIp)
+        pData = WriteInterpOpTraceU16(pData, InterpOpTraceBreak);
+    pData = WriteInterpOpTraceU16(pData, (uint16_t)opcode);
+
+    // Var offsets follow the opcode, dvar first.
+    const uint32_t varCount = s_interpTraceOpDVars[opcode] + GetInterpTraceOpSVars(opcode);
+    for (uint32_t i = 1; i <= varCount; i++)
+    {
+        const uint32_t offset = (uint32_t)ip[i];
+        if (offset < InterpOpTraceLongOffset)
+        {
+            pData = WriteInterpOpTraceU16(pData, (uint16_t)offset);
+        }
+        else
+        {
+            pData = WriteInterpOpTraceU16(pData, InterpOpTraceLongOffset);
+            memcpy(pData, &offset, sizeof(offset));
+            pData += sizeof(offset);
+        }
+    }
+
+    pBuffer->used += (uint32_t)(pData - pStart);
+    const uint32_t length = s_interpTraceOpLen[opcode];
+    pBuffer->pNextIp = ip + (length != 0 ? length : 3 + ip[2]);
+}
+
+static void FlushInterpOpTrace()
+{
+    // Threads that are still running can race with this flush; stop the workload before shutdown.
+    for (InterpOpTraceBuffer* pBuffer = s_interpOpTraceBuffers.load(std::memory_order_acquire); pBuffer != nullptr; pBuffer = pBuffer->pNext)
+        FlushInterpOpTraceBuffer(pBuffer);
+    if (GetInterpOpTraceFile() != nullptr)
+        fflush(GetInterpOpTraceFile());
+}
+#endif // INTERP_TRACE_OPS
 
 #ifdef PROFILE_INTERP
 struct InterpMethodProfile
@@ -205,6 +386,9 @@ void DumpInterpProfile()
 #endif // INTERP_COUNT_OPS
 #ifdef PROFILE_INTERP
     DumpInterpMethodProfile();
+#endif
+#ifdef INTERP_TRACE_OPS
+    FlushInterpOpTrace();
 #endif
 }
 
@@ -1155,8 +1339,8 @@ NOINLINE static void InterpTryActivateDelayedR2RCode(InterpreterFrame* pInterpre
 
 // When enabled, each opcode dispatches directly to the next one via an indirect goto,
 // avoiding the overhead of the central switch dispatch.
-// Opcode counting and method profiling use the central switch.
-#if !defined(TARGET_WINDOWS) && !defined(TARGET_WASMARCH) && !defined(DEBUG) && !defined(INTERP_COUNT_OPS) && !defined(PROFILE_INTERP)
+// Opcode counting, method profiling and opcode tracing use the central switch.
+#if !defined(TARGET_WINDOWS) && !defined(TARGET_WASMARCH) && !defined(DEBUG) && !defined(INTERP_COUNT_OPS) && !defined(PROFILE_INTERP) && !defined(INTERP_TRACE_OPS)
 #define USE_COMPUTED_GOTO 1
 #endif
 
@@ -1831,6 +2015,16 @@ MAIN_LOOP:
 #else
             opcode = ip[0];
 SWITCH_OPCODE:
+#ifdef INTERP_TRACE_OPS
+            if (opcode == INTOP_TRACE_BB_START)
+            {
+                // Force a break before the next traced instruction, even on fall-through.
+                if (t_pInterpOpTraceBuffer != nullptr)
+                    t_pInterpOpTraceBuffer->pNextIp = nullptr;
+                ip++;
+                continue;
+            }
+#endif
 #ifdef INTERP_COUNT_OPS
             if (opcode < INTOP_LAST)
             {
@@ -1844,6 +2038,10 @@ SWITCH_OPCODE:
 #ifdef PROFILE_INTERP
             if (opcode < INTOP_LAST)
                 methodProfile->opcodes.fetch_add(1, std::memory_order_relaxed);
+#endif
+#ifdef INTERP_TRACE_OPS
+            if (opcode < INTOP_LAST)
+                TraceInterpOp(ip, opcode);
 #endif
             switch (opcode)
             {

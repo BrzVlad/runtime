@@ -507,6 +507,10 @@ OPDEF(INTOP_DEBUG_METHOD_ENTER, "debug.method.enter", 2, 0, 0, InterpOpInt)
 OPDEF(INTOP_DEBUG_SEQ_POINT, "debug.seq.point", 1, 0, 0, InterpOpNoArgs)
 #endif
 
+#ifdef INTERP_TRACE_OPS
+OPDEF(INTOP_TRACE_BB_START, "trace.bb.start", 1, 0, 0, InterpOpNoArgs)
+#endif
+
 // All instructions after this point are IROPS, instructions that are not emitted/executed
 OPDEF(INTOP_NOP, "nop", 1, 0, 0, InterpOpNoArgs)
 OPDEF(INTOP_DEF, "def", 2, 1, 0, InterpOpNoArgs)

@@ -876,14 +876,25 @@ void InterpCompiler::PushTypeVT(CORINFO_CLASS_HANDLE clsHnd, int size)
 int32_t InterpCompiler::ComputeCodeSize()
 {
     int32_t codeSize = 0;
+#ifdef INTERP_TRACE_OPS
+    int32_t traceMarkerCount = 0;
+#endif
 
     for (InterpBasicBlock *bb = m_pEntryBB; bb != NULL; bb = bb->pNextBB)
     {
+#ifdef INTERP_TRACE_OPS
+        traceMarkerCount++;
+#endif
         for (InterpInst *ins = bb->pFirstIns; ins != NULL; ins = ins->pNext)
         {
             codeSize += GetInsLength(ins);
         }
     }
+#ifdef INTERP_TRACE_OPS
+    if (traceMarkerCount > INT32_MAX - codeSize)
+        NO_WAY("Bytecode size with trace markers exceeds the interpreter limit");
+    codeSize += traceMarkerCount;
+#endif
     return codeSize;
 }
 
@@ -1163,6 +1174,10 @@ int32_t *InterpCompiler::EmitBBCode(int32_t *ip, InterpBasicBlock *bb, TArray<Re
 {
     m_pCBB = bb;
     m_pCBB->nativeOffset = (int32_t)(ip - m_pMethodCode);
+
+#ifdef INTERP_TRACE_OPS
+    *ip++ = INTOP_TRACE_BB_START;
+#endif
 
     for (InterpInst *ins = bb->pFirstIns; ins != NULL; ins = ins->pNext)
     {
