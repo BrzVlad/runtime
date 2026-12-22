@@ -5,6 +5,7 @@
 #include "interptiming.h"
 
 #include <algorithm>
+#include <array>
 
 namespace
 {
@@ -20,6 +21,41 @@ bool CanPropagateCopy(const InterpVar& var)
 {
     // Call arguments need distinct slots in the call's contiguous argument area.
     return !var.addressExposed && !var.usedAsCallArg && !var.pinned;
+}
+
+struct ImmediateOps
+{
+    uint16_t right;
+    uint16_t left;
+};
+
+constexpr auto MakeImmediateOps()
+{
+    static_assert(INTOP_INVALID == 0 && INTOP_LAST <= UINT16_MAX);
+    std::array<ImmediateOps, INTOP_LAST> ops{};
+    ops[INTOP_ADD_I4] = {INTOP_ADD_I4_IMM, INTOP_ADD_I4_IMM};
+    ops[INTOP_ADD_I8] = {INTOP_ADD_I8_IMM, INTOP_ADD_I8_IMM};
+    ops[INTOP_SUB_I4] = {INTOP_SUB_I4_IMM, INTOP_INVALID};
+    ops[INTOP_AND_I4] = {INTOP_AND_I4_IMM, INTOP_AND_I4_IMM};
+    ops[INTOP_CGT_UN_I4] = {INTOP_CGT_UN_I4_IMM, INTOP_INVALID};
+    ops[INTOP_BEQ_I4] = {INTOP_BEQ_I4_IMM, INTOP_BEQ_I4_IMM};
+    ops[INTOP_BNE_UN_I4] = {INTOP_BNE_UN_I4_IMM, INTOP_BNE_UN_I4_IMM};
+    ops[INTOP_BLT_I4] = {INTOP_BLT_I4_IMM, INTOP_BGT_I4_IMM};
+    ops[INTOP_BGT_I4] = {INTOP_BGT_I4_IMM, INTOP_BLT_I4_IMM};
+    ops[INTOP_CONV_I8_I4] = {INTOP_LDC_I8_I4, INTOP_INVALID};
+    ops[INTOP_RET] = {INTOP_RET_IMM, INTOP_INVALID};
+    ops[INTOP_RET_I1] = {INTOP_RET_NARROW_IMM, INTOP_INVALID};
+    ops[INTOP_RET_U1] = {INTOP_RET_NARROW_IMM, INTOP_INVALID};
+    ops[INTOP_RET_I2] = {INTOP_RET_NARROW_IMM, INTOP_INVALID};
+    ops[INTOP_RET_U2] = {INTOP_RET_NARROW_IMM, INTOP_INVALID};
+    return ops;
+}
+
+constexpr auto ImmediateOpsByOpcode = MakeImmediateOps();
+
+bool IsIntegerConstant(int32_t opcode)
+{
+    return opcode >= INTOP_LDC_I4 && opcode <= INTOP_LDC_I8_I4;
 }
 }
 
@@ -40,6 +76,31 @@ void InterpCompiler::CopyProp()
 
     for (InterpBasicBlock *pBB = m_pEntryBB; pBB != nullptr; pBB = pBB->pNextBB)
     {
+        auto getConstant = [&](int32_t var, bool wide, int32_t& result)
+        {
+            const CopyPropValue& value = pValues[var];
+            if (value.pBB != pBB)
+                return false;
+
+            const InterpInst *def = value.pDef;
+            if (!IsIntegerConstant(def->opcode) || m_pVars[var].global || !CanPropagateCopy(m_pVars[var]))
+                return false;
+
+            if (def->opcode == (wide ? INTOP_LDC_I8_0 : INTOP_LDC_I4_0))
+            {
+                result = 0;
+                return true;
+            }
+            if ((!wide && def->opcode == INTOP_LDC_I4) ||
+                (wide && (def->opcode == INTOP_LDC_I8_I4 ||
+                          (def->opcode == INTOP_LDC_I8 && def->data[1] == (def->data[0] >> 31)))))
+            {
+                result = def->data[0];
+                return true;
+            }
+            return false;
+        };
+
         for (InterpInst *pIns = pBB->pFirstIns; pIns != nullptr; pIns = pIns->pNext)
         {
             int32_t opcode = pIns->opcode;
@@ -58,6 +119,51 @@ void InterpCompiler::CopyProp()
                 {
                     INTERP_DUMP("cprop %d -> %d\n", var, value.source);
                     pIns->sVars[i] = value.source;
+                }
+            }
+
+            const ImmediateOps immediateOps = ImmediateOpsByOpcode[opcode];
+            int32_t immediateOp = immediateOps.right;
+            if (immediateOp != INTOP_INVALID)
+            {
+                const bool binary = g_interpOpSVars[opcode] == 2;
+                const bool wide = opcode == INTOP_ADD_I8 ||
+                                  (opcode == INTOP_RET && m_pVars[pIns->sVars[0]].interpType == InterpTypeI8);
+                int32_t immediate;
+                int32_t src = pIns->sVars[0];
+                bool found = getConstant(pIns->sVars[binary ? 1 : 0], wide, immediate);
+                if (!found && immediateOps.left != INTOP_INVALID && getConstant(src, wide, immediate))
+                {
+                    found = true;
+                    src = pIns->sVars[1];
+                    immediateOp = immediateOps.left;
+                }
+
+                if (found)
+                {
+                    if (opcode == INTOP_RET_I1)
+                        immediate = static_cast<int8_t>(immediate);
+                    else if (opcode == INTOP_RET_U1)
+                        immediate = static_cast<uint8_t>(immediate);
+                    else if (opcode == INTOP_RET_I2)
+                        immediate = static_cast<int16_t>(immediate);
+                    else if (opcode == INTOP_RET_U2)
+                        immediate = static_cast<uint16_t>(immediate);
+
+                    // Replacement instructions may need more inline data than the original.
+                    InterpInst *replacement = InsertInsBB(pBB, pIns, immediateOp);
+                    replacement->ilOffset = pIns->ilOffset;
+                    replacement->flags = pIns->flags;
+                    if (g_interpOpDVars[opcode])
+                        replacement->dVar = pIns->dVar;
+                    if (binary)
+                        replacement->sVars[0] = src;
+                    if (InterpOpIsImmBranch(immediateOp))
+                        replacement->info.pTargetBB = pIns->info.pTargetBB;
+                    replacement->data[0] = immediate;
+                    ClearIns(pIns);
+                    pIns = replacement;
+                    opcode = immediateOp;
                 }
             }
 
@@ -114,7 +220,7 @@ void InterpCompiler::CopyProp()
             {
                 int32_t var = pIns->dVar;
                 if (!m_pVars[var].global && !pLive[var] &&
-                    opcode >= INTOP_MOV_I4_I1 && opcode <= INTOP_MOV_VT)
+                    ((opcode >= INTOP_MOV_I4_I1 && opcode <= INTOP_MOV_VT) || IsIntegerConstant(opcode)))
                 {
                     INTERP_DUMP("remove dead store to %d\n", var);
                     ClearIns(pIns);

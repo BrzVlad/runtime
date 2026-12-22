@@ -80,15 +80,21 @@ static inline bool InterpOpIsUncondBranch(int32_t opcode)
     return opcode == INTOP_BR;
 }
 
+static inline bool InterpOpIsImmBranch(int32_t opcode)
+{
+    return opcode >= INTOP_BEQ_I4_IMM && opcode <= INTOP_BGT_I4_IMM;
+}
+
 static inline bool InterpOpIsCondBranch(int32_t opcode)
 {
-    return opcode >= INTOP_BRFALSE_I4 && opcode <= INTOP_BLT_UN_R8;
+    return (opcode >= INTOP_BRFALSE_I4 && opcode <= INTOP_BLT_UN_R8) || InterpOpIsImmBranch(opcode);
 }
 
 // Check if opcode is a return instruction
 static inline bool InterpOpIsReturn(int32_t opcode)
 {
-    return opcode >= INTOP_RET && opcode <= INTOP_RET_VT_LOCALLOC;
+    return (opcode >= INTOP_RET && opcode <= INTOP_RET_VT_LOCALLOC) ||
+           opcode == INTOP_RET_IMM || opcode == INTOP_RET_NARROW_IMM;
 }
 
 // Check if opcode is a direct call (target can be resolved statically from data items)

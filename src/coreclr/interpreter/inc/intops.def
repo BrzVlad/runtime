@@ -26,6 +26,7 @@ OPDEF(INTOP_LDC_I4, "ldc.i4", 3, 1, 0, InterpOpInt)
 OPDEF(INTOP_LDC_I4_0, "ldc.i4.0", 2, 1, 0, InterpOpNoArgs)
 OPDEF(INTOP_LDC_I8_0, "ldc.i8.0", 2, 1, 0, InterpOpNoArgs)
 OPDEF(INTOP_LDC_I8, "ldc.i8", 4, 1, 0, InterpOpLongInt)
+OPDEF(INTOP_LDC_I8_I4, "ldc.i8.i4", 3, 1, 0, InterpOpInt)
 
 OPDEF(INTOP_LDC_R4, "ldc.r4", 3, 1, 0, InterpOpFloat)
 OPDEF(INTOP_LDC_R8, "ldc.r8", 4, 1, 0, InterpOpDouble)
@@ -506,6 +507,34 @@ OPDEF(INTOP_STORESTUBCONTEXT, "storestubcontext", 2, 1, 0, InterpOpNoArgs)
 OPDEF(INTOP_DEBUG_METHOD_ENTER, "debug.method.enter", 2, 0, 0, InterpOpInt)
 OPDEF(INTOP_DEBUG_SEQ_POINT, "debug.seq.point", 1, 0, 0, InterpOpNoArgs)
 #endif
+
+OPDEF(INTOP_SUB_I4_IMM, "sub.i4.imm", 4, 1, 1, InterpOpInt)
+OPDEF(INTOP_AND_I4_IMM, "and.i4.imm", 4, 1, 1, InterpOpInt)
+OPDEF(INTOP_CGT_UN_I4_IMM, "cgt.un.i4.imm", 4, 1, 1, InterpOpInt)
+OPDEF(INTOP_RET_IMM, "ret.imm", 2, 0, 0, InterpOpInt)
+OPDEF(INTOP_RET_NARROW_IMM, "ret.narrow.imm", 2, 0, 0, InterpOpInt)
+
+OPDEF(INTOP_BEQ_I4_IMM, "beq.i4.imm", 4, 0, 1, InterpOpBranch)
+OPDEF(INTOP_BNE_UN_I4_IMM, "bne.un.i4.imm", 4, 0, 1, InterpOpBranch)
+OPDEF(INTOP_BLT_I4_IMM, "blt.i4.imm", 4, 0, 1, InterpOpBranch)
+OPDEF(INTOP_BGT_I4_IMM, "bgt.i4.imm", 4, 0, 1, InterpOpBranch)
+
+// Packed opcodes are emitted late and retain the component bytecode slots.
+OPDEF(INTOP_INITLOCALS_SP, "initlocals.sp", 4, 0, 0, InterpOpThreeInts)
+OPDEF(INTOP_MOV_4_4, "mov.4.4", 6, 0, 0, InterpOpNoArgs)
+OPDEF(INTOP_MOV_4_8, "mov.4.8", 6, 0, 0, InterpOpNoArgs)
+OPDEF(INTOP_MOV_8_8, "mov.8.8", 6, 0, 0, InterpOpNoArgs)
+OPDEF(INTOP_MOV_8_8_8, "mov.8.8.8", 9, 0, 0, InterpOpNoArgs)
+OPDEF(INTOP_MOV_I4_U1_RET_U1, "mov.i4.u1.ret.u1", 5, 0, 0, InterpOpNoArgs)
+OPDEF(INTOP_LDIND_U1_RET, "ldind.u1.ret", 6, 0, 0, InterpOpNoArgs)
+OPDEF(INTOP_LDIND_U1_RET_U1, "ldind.u1.ret.u1", 6, 0, 0, InterpOpNoArgs)
+OPDEF(INTOP_LDIND_I4_RET, "ldind.i4.ret", 6, 0, 0, InterpOpNoArgs)
+OPDEF(INTOP_LDIND_I8_RET, "ldind.i8.ret", 6, 0, 0, InterpOpNoArgs)
+OPDEF(INTOP_BRTRUE_I4_SP, "brtrue.i4.sp", 4, 0, 0, InterpOpNoArgs)
+OPDEF(INTOP_BLT_I4_SP, "blt.i4.sp", 5, 0, 0, InterpOpNoArgs)
+OPDEF(INTOP_BGT_I4_SP, "bgt.i4.sp", 5, 0, 0, InterpOpNoArgs)
+OPDEF(INTOP_BLT_I4_IMM_SP, "blt.i4.imm.sp", 5, 0, 0, InterpOpNoArgs)
+OPDEF(INTOP_BGT_I4_IMM_SP, "bgt.i4.imm.sp", 5, 0, 0, InterpOpNoArgs)
 
 // All instructions after this point are IROPS, instructions that are not emitted/executed
 OPDEF(INTOP_NOP, "nop", 1, 0, 0, InterpOpNoArgs)

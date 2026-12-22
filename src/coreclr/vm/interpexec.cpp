@@ -1685,6 +1685,13 @@ SWITCH_OPCODE:
                     memset(LOCAL_VAR_ADDR(ip[1], void), 0, ip[2]);
                     ip += 3;
                     INTOP_NEXT;
+                INTOP_CASE(INTOP_INITLOCALS_SP)
+                    memset(LOCAL_VAR_ADDR(ip[1], void), 0, ip[2]);
+                    pFrame->ip = ip + 3;
+                    if (g_TrapReturningThreads)
+                        InterpHandleThreadTrap();
+                    ip += 4;
+                    INTOP_NEXT;
                 INTOP_CASE(INTOP_MEMBAR)
                     MemoryBarrier();
                     ip++;
@@ -1714,6 +1721,10 @@ SWITCH_OPCODE:
                 INTOP_CASE(INTOP_LDC_I8)
                     LOCAL_VAR(ip[1], int64_t) = (int64_t)(uint32_t)ip[2] + ((int64_t)ip[3] << 32);
                     ip += 4;
+                    INTOP_NEXT;
+                INTOP_CASE(INTOP_LDC_I8_I4)
+                    LOCAL_VAR(ip[1], int64_t) = ip[2];
+                    ip += 3;
                     INTOP_NEXT;
                 INTOP_CASE(INTOP_LDC_R4)
                     LOCAL_VAR(ip[1], int32_t) = ip[2];
@@ -1755,6 +1766,12 @@ SWITCH_OPCODE:
                     // Return uint16 value
                     *(int64_t*)pFrame->pRetVal = (uint16_t)LOCAL_VAR(ip[1], int32_t);
                     INTOP_EXIT_FRAME;
+                INTOP_CASE(INTOP_RET_IMM)
+                    *(int64_t*)pFrame->pRetVal = ip[1];
+                    INTOP_EXIT_FRAME_NO_LOCALLOC;
+                INTOP_CASE(INTOP_RET_NARROW_IMM)
+                    *(int64_t*)pFrame->pRetVal = ip[1];
+                    INTOP_EXIT_FRAME;
                 INTOP_CASE(INTOP_RET_VT)
                     memmove(pFrame->pRetVal, LOCAL_VAR_ADDR(ip[1], void), ip[2]);
                     INTOP_EXIT_FRAME_NO_LOCALLOC;
@@ -1793,6 +1810,27 @@ SWITCH_OPCODE:
                 // Normal moves between vars
                 INTOP_CASE(INTOP_MOV_4) MOV(int32_t, int32_t); INTOP_NEXT;
                 INTOP_CASE(INTOP_MOV_8) MOV(int64_t, int64_t); INTOP_NEXT;
+                INTOP_CASE(INTOP_MOV_4_4)
+                    MOV(int32_t, int32_t);
+                    MOV(int32_t, int32_t);
+                    INTOP_NEXT;
+                INTOP_CASE(INTOP_MOV_4_8)
+                    MOV(int32_t, int32_t);
+                    MOV(int64_t, int64_t);
+                    INTOP_NEXT;
+                INTOP_CASE(INTOP_MOV_8_8)
+                    MOV(int64_t, int64_t);
+                    MOV(int64_t, int64_t);
+                    INTOP_NEXT;
+                INTOP_CASE(INTOP_MOV_8_8_8)
+                    MOV(int64_t, int64_t);
+                    MOV(int64_t, int64_t);
+                    MOV(int64_t, int64_t);
+                    INTOP_NEXT;
+                INTOP_CASE(INTOP_MOV_I4_U1_RET_U1)
+                    MOV(int32_t, uint8_t);
+                    *(int64_t*)pFrame->pRetVal = (uint8_t)LOCAL_VAR(ip[1], int32_t);
+                    INTOP_EXIT_FRAME;
 #undef MOV
 
                 INTOP_CASE(INTOP_MOV_VT)
@@ -2221,6 +2259,12 @@ SWITCH_OPCODE:
                     ip += ip[1];
                     INTOP_NEXT;
 
+#define POLL_BEFORE_BRANCH()            \
+    pFrame->ip = ip;                    \
+    if (g_TrapReturningThreads)         \
+        InterpHandleThreadTrap();      \
+    ip++;
+
 #define BR_UNOP(datatype, op)           \
     if (LOCAL_VAR(ip[1], datatype) op)  \
         ip += ip[2];                    \
@@ -2236,6 +2280,10 @@ SWITCH_OPCODE:
                 INTOP_CASE(INTOP_BRTRUE_I4)
                     BR_UNOP(int32_t, != 0);
                     INTOP_NEXT;
+                INTOP_CASE(INTOP_BRTRUE_I4_SP)
+                    POLL_BEFORE_BRANCH();
+                    BR_UNOP(int32_t, != 0);
+                    INTOP_NEXT;
                 INTOP_CASE(INTOP_BRTRUE_I8)
                     BR_UNOP(int64_t, != 0);
                     INTOP_NEXT;
@@ -2249,6 +2297,40 @@ SWITCH_OPCODE:
 
 #define BR_BINOP(datatype, op) \
     BR_BINOP_COND(LOCAL_VAR(ip[1], datatype) op LOCAL_VAR(ip[2], datatype))
+
+#define BR_I4_IMM(op) \
+    ip += LOCAL_VAR(ip[1], int32_t) op ip[3] ? ip[2] : 4;
+
+                INTOP_CASE(INTOP_BEQ_I4_IMM)
+                    BR_I4_IMM(==);
+                    INTOP_NEXT;
+                INTOP_CASE(INTOP_BNE_UN_I4_IMM)
+                    BR_I4_IMM(!=);
+                    INTOP_NEXT;
+                INTOP_CASE(INTOP_BLT_I4_IMM)
+                    BR_I4_IMM(<);
+                    INTOP_NEXT;
+                INTOP_CASE(INTOP_BGT_I4_IMM)
+                    BR_I4_IMM(>);
+                    INTOP_NEXT;
+                INTOP_CASE(INTOP_BLT_I4_IMM_SP)
+                    POLL_BEFORE_BRANCH();
+                    BR_I4_IMM(<);
+                    INTOP_NEXT;
+                INTOP_CASE(INTOP_BGT_I4_IMM_SP)
+                    POLL_BEFORE_BRANCH();
+                    BR_I4_IMM(>);
+                    INTOP_NEXT;
+                INTOP_CASE(INTOP_BLT_I4_SP)
+                    POLL_BEFORE_BRANCH();
+                    BR_BINOP(int32_t, <);
+                    INTOP_NEXT;
+                INTOP_CASE(INTOP_BGT_I4_SP)
+                    POLL_BEFORE_BRANCH();
+                    BR_BINOP(int32_t, >);
+                    INTOP_NEXT;
+#undef BR_I4_IMM
+#undef POLL_BEFORE_BRANCH
 
                 INTOP_CASE(INTOP_BEQ_I4)
                     BR_BINOP(int32_t, ==);
@@ -2475,6 +2557,18 @@ SWITCH_OPCODE:
                     INTOP_NEXT;
                 INTOP_CASE(INTOP_ADD_I8_IMM)
                     LOCAL_VAR(ip[1], int64_t) = LOCAL_VAR(ip[2], int64_t) + ip[3];
+                    ip += 4;
+                    INTOP_NEXT;
+                INTOP_CASE(INTOP_SUB_I4_IMM)
+                    LOCAL_VAR(ip[1], int32_t) = LOCAL_VAR(ip[2], int32_t) - ip[3];
+                    ip += 4;
+                    INTOP_NEXT;
+                INTOP_CASE(INTOP_AND_I4_IMM)
+                    LOCAL_VAR(ip[1], int32_t) = LOCAL_VAR(ip[2], int32_t) & ip[3];
+                    ip += 4;
+                    INTOP_NEXT;
+                INTOP_CASE(INTOP_CGT_UN_I4_IMM)
+                    LOCAL_VAR(ip[1], int32_t) = LOCAL_VAR(ip[2], uint32_t) > static_cast<uint32_t>(ip[3]);
                     ip += 4;
                     INTOP_NEXT;
                 INTOP_CASE(INTOP_ADD_OVF_I4)
@@ -2946,6 +3040,22 @@ SWITCH_OPCODE:
                 INTOP_CASE(INTOP_LDIND_R8)
                     LDIND(double, double);
                     INTOP_NEXT;
+                INTOP_CASE(INTOP_LDIND_U1_RET)
+                    LDIND(int32_t, uint8_t);
+                    *(int64_t*)pFrame->pRetVal = LOCAL_VAR(ip[1], int64_t);
+                    INTOP_EXIT_FRAME_NO_LOCALLOC;
+                INTOP_CASE(INTOP_LDIND_U1_RET_U1)
+                    LDIND(int32_t, uint8_t);
+                    *(int64_t*)pFrame->pRetVal = (uint8_t)LOCAL_VAR(ip[1], int32_t);
+                    INTOP_EXIT_FRAME;
+                INTOP_CASE(INTOP_LDIND_I4_RET)
+                    LDIND(int32_t, int32_t);
+                    *(int64_t*)pFrame->pRetVal = LOCAL_VAR(ip[1], int64_t);
+                    INTOP_EXIT_FRAME_NO_LOCALLOC;
+                INTOP_CASE(INTOP_LDIND_I8_RET)
+                    LDIND(int64_t, int64_t);
+                    *(int64_t*)pFrame->pRetVal = LOCAL_VAR(ip[1], int64_t);
+                    INTOP_EXIT_FRAME_NO_LOCALLOC;
 #undef LDIND
                 INTOP_CASE(INTOP_LDIND_VT)
                 {

@@ -999,6 +999,8 @@ int32_t* InterpCompiler::EmitCodeIns(int32_t *ip, InterpInst *ins, TArray<Reloc*
             relocs->Add(reloc);
             *ip++ = (int32_t)0xdeadbeef;
         }
+        if (InterpOpIsImmBranch(opcode))
+            *ip++ = ins->data[0];
     }
     else if (opcode == INTOP_MOV_SRC_OFF)
     {
@@ -1159,17 +1161,66 @@ void InterpCompiler::PatchRelocations(TArray<Reloc*, MemPoolAllocator> *relocs)
     }
 }
 
+static int32_t PackEmittedOps(const int32_t *prev, const int32_t *next)
+{
+    switch (*prev)
+    {
+        case INTOP_INITLOCALS:
+            return *next == INTOP_SAFEPOINT ? INTOP_INITLOCALS_SP : INTOP_INVALID;
+        case INTOP_MOV_4:
+            if (*next == INTOP_MOV_4)
+                return INTOP_MOV_4_4;
+            if (*next == INTOP_MOV_8)
+                return INTOP_MOV_4_8;
+            break;
+        case INTOP_MOV_8:
+            return *next == INTOP_MOV_8 ? INTOP_MOV_8_8 : INTOP_INVALID;
+        case INTOP_MOV_8_8:
+            return *next == INTOP_MOV_8 ? INTOP_MOV_8_8_8 : INTOP_INVALID;
+        case INTOP_MOV_I4_U1:
+            if (*next == INTOP_RET_U1 && prev[1] == next[1])
+                return INTOP_MOV_I4_U1_RET_U1;
+            break;
+        case INTOP_LDIND_U1:
+            if ((*next == INTOP_RET || *next == INTOP_RET_U1) && prev[1] == next[1])
+                return *next == INTOP_RET ? INTOP_LDIND_U1_RET : INTOP_LDIND_U1_RET_U1;
+            break;
+        case INTOP_LDIND_I4:
+        case INTOP_LDIND_I8:
+            if (*next == INTOP_RET && prev[1] == next[1])
+                return *prev == INTOP_LDIND_I4 ? INTOP_LDIND_I4_RET : INTOP_LDIND_I8_RET;
+            break;
+        case INTOP_SAFEPOINT:
+            switch (*next)
+            {
+                case INTOP_BRTRUE_I4:     return INTOP_BRTRUE_I4_SP;
+                case INTOP_BLT_I4:        return INTOP_BLT_I4_SP;
+                case INTOP_BGT_I4:        return INTOP_BGT_I4_SP;
+                case INTOP_BLT_I4_IMM:    return INTOP_BLT_I4_IMM_SP;
+                case INTOP_BGT_I4_IMM:    return INTOP_BGT_I4_IMM_SP;
+                default:                 break;
+            }
+            break;
+        default:
+            break;
+    }
+
+    return INTOP_INVALID;
+}
+
 int32_t *InterpCompiler::EmitBBCode(int32_t *ip, InterpBasicBlock *bb, TArray<Reloc*, MemPoolAllocator> *relocs)
 {
     m_pCBB = bb;
     m_pCBB->nativeOffset = (int32_t)(ip - m_pMethodCode);
+    const bool debugCode = m_corJitFlags.IsSet(CORJIT_FLAGS::CORJIT_FLAG_DEBUG_CODE);
+    int32_t *prev = nullptr;
 
     for (InterpInst *ins = bb->pFirstIns; ins != NULL; ins = ins->pNext)
     {
         if (InterpOpIsEmitNop(ins->opcode))
         {
             ins->nativeOffset = (int32_t)(ip - m_pMethodCode);
-            if (m_corJitFlags.IsSet(CORJIT_FLAGS::CORJIT_FLAG_DEBUG_CODE))
+            if (debugCode)
             {
                 // FIXME We should avoid removing these instructions in the first place. I believe
                 // this only needs to be handled by emitting INTOP_DEBUG_SEQ_POINT for CEE_POP.
@@ -1183,7 +1234,23 @@ int32_t *InterpCompiler::EmitBBCode(int32_t *ip, InterpBasicBlock *bb, TArray<Re
             continue;
         }
 
+        int32_t *start = ip;
         ip = EmitCodeIns(ip, ins, relocs);
+        if (!debugCode && start != ip)
+        {
+            if (prev != nullptr)
+            {
+                int32_t packed = PackEmittedOps(prev, start);
+                if (packed != INTOP_INVALID)
+                {
+                    *prev = packed;
+                    if (packed != INTOP_MOV_8_8)
+                        prev = nullptr;
+                    continue;
+                }
+            }
+            prev = start;
+        }
     }
 
     m_pCBB->nativeEndOffset = (int32_t)(ip - m_pMethodCode);
@@ -12497,6 +12564,8 @@ static void DumpInsData(InterpInst *ins, int32_t insOffset, const int32_t *pData
                 printf(" BB%d", ins->info.pTargetBB->index);
             else
                 printf(" IR_%04x", insOffset + *pData);
+            if (InterpOpIsImmBranch(opcode))
+                printf(", %d", ins ? pData[0] : pData[1]);
             break;
         case InterpOpLdPtr:
             {
